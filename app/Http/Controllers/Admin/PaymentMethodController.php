@@ -47,9 +47,19 @@ class PaymentMethodController extends Controller
 
             if ($configs) {
                 foreach ($configs['fields'] as $fieldKey => $fieldAttributes) {
+                    if ($payment === 'razorpay' && ($fieldAttributes['type'] !== 'password' || !$request->filled($fieldKey))) {
+                        continue;
+                    }
+
                     $envKey = strtoupper($fieldKey);
                     $newValue = decryptKey($request->$fieldKey);
                     DotenvEditor::setKey($envKey, $newValue);
+                    if ($payment !== 'razorpay') {
+                        DotenvEditor::save();
+                    }
+                }
+
+                if ($payment === 'razorpay') {
                     DotenvEditor::save();
                 }
 

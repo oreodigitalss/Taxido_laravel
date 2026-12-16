@@ -8,6 +8,8 @@ use App\Enums\PaymentStatus;
 use App\Http\Traits\PaymentTrait;
 use App\Models\PaymentTransactions;
 use App\Http\Traits\TransactionsTrait;
+use Illuminate\Support\Facades\DB;
+use Jackiedo\DotenvEditor\Facades\DotenvEditor;
 use Modules\RazorPay\Enums\RazorPayEvent;
 
 class RazorPay
@@ -16,7 +18,12 @@ class RazorPay
 
     public static function getProvider()
     {
-        return new Api(env('RAZORPAY_KEY'), env('RAZORPAY_SECRET'));
+        return new Api(self::setting('RAZORPAY_KEY'), self::setting('RAZORPAY_SECRET'));
+    }
+
+    public static function setting(string $key): ?string
+    {
+        return env($key) ?? (DotenvEditor::getKeys([$key])[$key]['value'] ?? null);
     }
 
     public static function getIntent($obj, $request)
@@ -43,9 +50,10 @@ class RazorPay
                     'item_id' => $obj->id,
                     'type' => $request->type,
                 ],
-                'amount' => (currencyConvert($request->currency_code ?? getDefaultCurrencyCode(), $obj?->total) * 100),
+                'amount' => (int) round((float) str_replace(',', '', currencyConvert($request->currency_code ?? getDefaultCurrencyCode(), $obj?->total)) * 100),
                 'currency' => $request->currency_code ?? getDefaultCurrencyCode(),
                 'callback_url' => route('razorpay.status', ['item_id' => $obj?->id, 'type' => $request->type]),
+                'callback_method' => 'get',
                 'description' => 'Order From '.config('app.name'),
             ]);
 
@@ -61,88 +69,90 @@ class RazorPay
                 ];
             }
 
-            throw new Exception( 'Something went to wrong in stripe gateway', 500);
+            throw new Exception( 'Unable to create a Razorpay payment link', 500);
         } catch (Exception $e) {
 
-            self::updatePaymentStatusByType($obj?->id, $request?->type, PaymentStatus::FAILED);
+            self::updatePaymentStatus($paymentTransaction ?? null, PaymentStatus::FAILED);
             throw new Exception($e->getMessage(), $e->getCode());
         }
     }
 
     public static function status($request)
     {
-        try {
+        $linkId = $request->input('razorpay_payment_link_id');
+        abort_unless(is_string($linkId) && $linkId !== '', 400);
 
-            $provider = self::getProvider();
-            $paymentTransaction = PaymentTransactions::where([
-                'transaction_id' => $request->razorpay_payment_link_id,
-                'type' => $request->type,
-            ])
-                ->first();
+        $payment = self::transactionForLink($linkId)
+            ->where('type', $request->input('type'))
+            ->where('item_id', $request->input('item_id'))
+            ->firstOrFail();
 
-            $transaction_id = $paymentTransaction->transaction_id;
-            $payment = $provider->paymentLink->fetch($transaction_id);
-            switch ($payment->status) {
-                case RazorPayEvent::COMPLETED:
-                    $status = PaymentStatus::COMPLETED;
-                    break;
+        $link = self::getProvider()->paymentLink->fetch($payment->transaction_id);
+        $status = match ($link->status) {
+            RazorPayEvent::COMPLETED => PaymentStatus::COMPLETED,
+            RazorPayEvent::FAILED => PaymentStatus::FAILED,
+            'cancelled' => PaymentStatus::CANCELLED,
+            'expired' => PaymentStatus::EXPIRED,
+            default => PaymentStatus::PENDING,
+        };
 
-                case RazorPayEvent::FAILED:
-                    $status = PaymentStatus::FAILED;
-                    break;
-
-                default:
-                    $status = PaymentStatus::PENDING;
-            }
-
-            return self::updatePaymentStatus($paymentTransaction, $status);
-
-        } catch (Exception $e) {
-
-            self::updatePaymentStatusByTrans($request->razorpay_payment_link_id, PaymentStatus::FAILED);
-            throw new Exception($e->getMessage(), $e->getCode());
-        }
+        return self::recordStatus($payment, $status);
     }
 
     public static function webhook($request)
     {
-        try {
+        $secret = self::setting('RAZORPAY_WEBHOOK_SECRET_KEY');
+        $signature = (string) $request->header('X-Razorpay-Signature');
+        $body = $request->getContent();
+        abort_if($secret === null || $secret === '', 503);
+        abort_unless(hash_equals(hash_hmac('sha256', $body, $secret), $signature), 401);
 
-            $provider = self::getProvider();
-            $response = @file_get_contents('php://input');
-            $signature = $request->header('X-Razorpay-Signature');
-            if ($response && $signature) {
-                $provider->utility->verifyWebhookSignature($response, $signature, env('RAZORPAY_WEBHOOK_SECRET_KEY'));
-            }
-
-            $item_id = $request->payload['payment_link']['notes']['item_id'];
-            $type = $request->payload['payment_link']['notes']['type'];
-            $paymentTransaction = PaymentTransactions::where([
-                'item_id' => $item_id, 'type' => $type,
-            ])->first();
-            switch ($request->event) {
-                case RazorPayEvent::PAID:
-                    $status = PaymentStatus::COMPLETED;
-                    break;
-
-                case RazorPayEvent::PARTIALLY_PAID:
-                    $status = PaymentStatus::PENDING;
-                    break;
-
-                case RazorPayEvent::CANCELLED:
-                    $status = PaymentStatus::CANCELLED;
-                    break;
-
-                default:
-                    $status = PaymentStatus::FAILED;
-                    break;
-            }
-
-            return self::updatePaymentStatus($paymentTransaction, $status);
-
-        } catch (Exception $e) {
-
-            throw new Exception($e->getMessage(), $e->getCode());
+        $event = json_decode($body, true);
+        abort_unless(is_array($event) && is_string($event['event'] ?? null), 400);
+        $status = match ($event['event']) {
+            RazorPayEvent::PAID => PaymentStatus::COMPLETED,
+            RazorPayEvent::PARTIALLY_PAID => PaymentStatus::PENDING,
+            RazorPayEvent::CANCELLED => PaymentStatus::CANCELLED,
+            RazorPayEvent::EXPIRED => PaymentStatus::EXPIRED,
+            default => null,
+        };
+        if ($status === null) {
+            return response()->noContent();
         }
+
+        $link = data_get($event, 'payload.payment_link.entity');
+        $linkId = $link['id'] ?? null;
+        abort_unless(is_string($linkId) && $linkId !== '', 400);
+        $payment = self::transactionForLink($linkId)->first();
+        abort_if($payment === null, 404);
+
+        self::recordStatus($payment, $status);
+
+        return response()->noContent();
+    }
+
+    private static function transactionForLink(string $linkId)
+    {
+        return PaymentTransactions::where('transaction_id', $linkId)
+            ->where('payment_method', config('razorpay.name'));
+    }
+
+    private static function recordStatus(PaymentTransactions $payment, string $status)
+    {
+        return DB::transaction(function () use ($payment, $status) {
+            $transaction = self::transactionForLink($payment->transaction_id)->lockForUpdate()->firstOrFail();
+            $terminal = in_array($transaction->payment_status, [
+                PaymentStatus::COMPLETED,
+                PaymentStatus::CANCELLED,
+                PaymentStatus::EXPIRED,
+                PaymentStatus::REFUNDED,
+            ], true);
+            if ($transaction->is_verified || ($terminal && $status !== PaymentStatus::COMPLETED)
+                || $transaction->payment_status === PaymentStatus::REFUNDED) {
+                $status = $transaction->payment_status;
+            }
+
+            return self::updatePaymentStatus($transaction, $status);
+        });
     }
 }

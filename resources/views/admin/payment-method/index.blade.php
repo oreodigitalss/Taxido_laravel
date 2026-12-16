@@ -38,13 +38,13 @@
                                     <ul class="payment-keys">
                                         @foreach ($paymentMethod['fields'] as $fieldKey => $field)
                                             @php
-                                                $fieldValue = $paymentMethod['slug'] === 'razorpay' ? ($paymentMethod['configs'][$fieldKey] ?? null) : env(strtoupper($fieldKey));
+                                                $fieldValue = $paymentMethod['slug'] === 'razorpay' ? ($field['type'] === 'password' ? \Modules\RazorPay\Payment\RazorPay::setting(strtoupper($fieldKey)) : null) : env(strtoupper($fieldKey));
                                             @endphp
                                             @if ($field['type'] === 'password')
                                                 <li>
                                                     <i class="ri-key-2-line"></i> {{ $field['label'] }} : <span>
                                                         @if (!empty($fieldValue))
-                                                            *****{{ substr($fieldValue, strlen($fieldValue) - 4) }}
+                                                            *****{{ $paymentMethod['slug'] === 'razorpay' ? '' : substr($fieldValue, strlen($fieldValue) - 4) }}
                                                         @else
                                                             N/A
                                                     </span>
@@ -98,7 +98,7 @@
                             @method('POST')
                             @foreach ($paymentMethod['fields'] as $fieldKey => $field)
                                 @php
-                                    $fieldValue = $paymentMethod['slug'] === 'razorpay' ? ($paymentMethod['configs'][$fieldKey] ?? null) : env(strtoupper($fieldKey));
+                                    $fieldValue = $paymentMethod['slug'] === 'razorpay' ? ($field['type'] === 'password' ? \Modules\RazorPay\Payment\RazorPay::setting(strtoupper($fieldKey)) : null) : env(strtoupper($fieldKey));
                                 @endphp
                                 <div class="form-group row">
                                     <label class="col-xxl-4" for="{{ $fieldKey }}">{{ $field['label'] }}</label>
@@ -118,8 +118,11 @@
                                                 placeholder="{{ $field['label'] }}"></textarea>
                                         @elseif ($field['type'] === 'password')
                                             <input class="form-control" type="password" name="{{ $fieldKey }}"
-                                                id="{{ $fieldKey }}" placeholder="{{ $field['label'] }}"
-                                                value="{{ encryptKey($fieldValue) }}">
+                                                id="{{ $fieldKey }}" placeholder="{{ $paymentMethod['slug'] === 'razorpay' && !empty($fieldValue) ? str_repeat('•', mb_strlen($fieldValue, 'UTF-8')) : $field['label'] }}"
+                                                value="{{ $paymentMethod['slug'] === 'razorpay' ? '' : encryptKey($fieldValue) }}"
+                                                @if ($paymentMethod['slug'] === 'razorpay') autocomplete="new-password"
+                                                    @if (!empty($fieldValue)) data-configured="true" @endif
+                                                @endif>
                                         @elseif ($field['type'] === 'text')
                                             <input class="form-control" type="text" name="{{ $fieldKey }}"
                                                 id="{{ $fieldKey }}" placeholder="{{ $field['label'] }}"
